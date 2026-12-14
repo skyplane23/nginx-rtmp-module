@@ -1,6 +1,21 @@
 # NGINX-based Media Streaming Server
 ## nginx-rtmp-module
 
+### Dynamic HLS variants
+
+This fork can omit unavailable renditions from live HLS master playlists.
+Enable filtering in the RTMP application alongside its existing `hls_variant` entries.
+
+```nginx
+hls_variant_dynamic on;
+hls_variant_timeout 15s;
+```
+
+Filtering defaults to off. Each media playlist update refreshes the master.
+Other variants must have a recent playlist and a nonempty final TS segment.
+If all publishers stop, normal HLS cleanup handles the remaining files.
+See the [Docker integration tests and configuration notes](lab/README.md).
+
 
 ### Project blog
 
