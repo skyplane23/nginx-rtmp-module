@@ -108,6 +108,8 @@ typedef struct {
     size_t                              audio_buffer_size;
     ngx_flag_t                          cleanup;
     ngx_array_t                        *variant;
+    ngx_flag_t                          variant_dynamic;
+    time_t                              variant_timeout;
     ngx_str_t                           base_url;
     ngx_int_t                           granularity;
     ngx_flag_t                          keys;
@@ -259,6 +261,20 @@ static ngx_command_t ngx_rtmp_hls_commands[] = {
       offsetof(ngx_rtmp_hls_app_conf_t, cleanup),
       NULL },
 
+    { ngx_string("hls_variant_dynamic"),
+      NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_RTMP_APP_CONF_OFFSET,
+      offsetof(ngx_rtmp_hls_app_conf_t, variant_dynamic),
+      NULL },
+
+    { ngx_string("hls_variant_timeout"),
+      NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_sec_slot,
+      NGX_RTMP_APP_CONF_OFFSET,
+      offsetof(ngx_rtmp_hls_app_conf_t, variant_timeout),
+      NULL },
+
     { ngx_string("hls_variant"),
       NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_1MORE,
       ngx_rtmp_hls_variant,
@@ -386,6 +402,86 @@ ngx_rtmp_hls_rename_file(u_char *src, u_char *dst)
 }
 
 
+/* Only inspect the module's own MPEG-TS layout. Never open a URI taken
+ * from a playlist: extract just the numeric id of its final fragment. */
+static ngx_int_t
+ngx_rtmp_hls_variant_active(ngx_rtmp_session_t *s, ngx_rtmp_hls_variant_t *var)
+{
+    ngx_rtmp_hls_ctx_t       *ctx;
+    ngx_rtmp_hls_app_conf_t  *hacf;
+    ngx_file_t                file;
+    ngx_file_info_t           fi;
+    u_char                    path[NGX_MAX_PATH], tail[1024];
+    u_char                   *p, *id, *end;
+    size_t                    len, size;
+    off_t                     offset;
+    ssize_t                   n;
+
+    ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_hls_module);
+    hacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_hls_module);
+
+    /* The publisher just atomically installed its own media playlist. */
+    if (var == ctx->var) {
+        return ctx->nfrags != 0;
+    }
+
+    len = ctx->var_playlist.len - (sizeof(".m3u8") - 1);
+    if (len + var->suffix.len + NGX_INT64_LEN + sizeof("/index.m3u8")
+        > sizeof(path))
+    {
+        return 0;
+    }
+
+    p = ngx_cpymem(path, ctx->var_playlist.data, len);
+    p = ngx_cpymem(p, var->suffix.data, var->suffix.len);
+    ngx_cpystrn(p, (u_char *) (hacf->nested ? "/index.m3u8" : ".m3u8"),
+                sizeof("/index.m3u8"));
+
+    ngx_memzero(&file, sizeof(ngx_file_t));
+    file.name.data = path;
+    file.name.len = ngx_strlen(path);
+    file.log = s->connection->log;
+    file.fd = ngx_open_file(path, NGX_FILE_RDONLY, NGX_FILE_OPEN, 0);
+    if (file.fd == NGX_INVALID_FILE) {
+        return 0;
+    }
+
+    if (ngx_fd_info(file.fd, &fi) == NGX_FILE_ERROR || !ngx_is_file(&fi)
+        || ngx_file_size(&fi) < 6
+        || ngx_time() - ngx_file_mtime(&fi) >= hacf->variant_timeout)
+    {
+        ngx_close_file(file.fd);
+        return 0;
+    }
+
+    size = (size_t) ngx_min(ngx_file_size(&fi), (off_t) sizeof(tail));
+    offset = ngx_file_size(&fi) - size;
+    n = ngx_read_file(&file, tail, size, offset);
+    ngx_close_file(file.fd);
+    if (n != (ssize_t) size || ngx_memcmp(tail + size - 4, ".ts\n", 4)) {
+        return 0;
+    }
+
+    end = tail + size - 4;
+    id = end;
+    while (id > tail && id[-1] >= '0' && id[-1] <= '9') {
+        id--;
+    }
+    if (id == tail || id == end || (size_t) (end - id) > NGX_INT64_LEN
+        || (id[-1] != '\n' && id[-1] != '/' && id[-1] != '-'))
+    {
+        return 0;
+    }
+
+    *p++ = hacf->nested ? '/' : '-';
+    p = ngx_cpymem(p, id, end - id);
+    ngx_memcpy(p, ".ts", sizeof(".ts"));
+
+    return ngx_file_info(path, &fi) != NGX_FILE_ERROR
+           && ngx_is_file(&fi) && ngx_file_size(&fi) > 0;
+}
+
+
 static ngx_int_t
 ngx_rtmp_hls_write_variant_playlist(ngx_rtmp_session_t *s)
 {
@@ -429,6 +525,10 @@ ngx_rtmp_hls_write_variant_playlist(ngx_rtmp_session_t *s)
     var = hacf->variant->elts;
     for (n = 0; n < hacf->variant->nelts; n++, var++)
     {
+        if (hacf->variant_dynamic && !ngx_rtmp_hls_variant_active(s, var)) {
+            continue;
+        }
+
         p = buffer;
         last = buffer + sizeof(buffer);
 
@@ -1396,13 +1496,24 @@ ngx_rtmp_hls_publish(ngx_rtmp_session_t *s, ngx_rtmp_publish_t *v)
 
                 ctx->var_playlist_bak.len = ctx->var_playlist.len +
                                             sizeof(".bak") - 1;
+                /* Different publishers can run on different workers. */
+                if (hacf->variant_dynamic) {
+                    ctx->var_playlist_bak.len += 1 + NGX_INT64_LEN;
+                }
                 ctx->var_playlist_bak.data = ngx_palloc(s->connection->pool,
                                                  ctx->var_playlist_bak.len + 1);
+                if (ctx->var_playlist_bak.data == NULL) {
+                    return NGX_ERROR;
+                }
 
                 pp = ngx_cpymem(ctx->var_playlist_bak.data,
                                 ctx->var_playlist.data,
                                 ctx->var_playlist.len);
                 pp = ngx_cpymem(pp, ".bak", sizeof(".bak") - 1);
+                if (hacf->variant_dynamic) {
+                    pp = ngx_sprintf(pp, ".%P", ngx_pid);
+                    ctx->var_playlist_bak.len = pp - ctx->var_playlist_bak.data;
+                }
                 *pp = 0;
 
                 break;
@@ -2306,6 +2417,8 @@ ngx_rtmp_hls_create_app_conf(ngx_conf_t *cf)
     conf->max_audio_delay = NGX_CONF_UNSET_MSEC;
     conf->audio_buffer_size = NGX_CONF_UNSET_SIZE;
     conf->cleanup = NGX_CONF_UNSET;
+    conf->variant_dynamic = NGX_CONF_UNSET;
+    conf->variant_timeout = NGX_CONF_UNSET;
     conf->granularity = NGX_CONF_UNSET;
     conf->keys = NGX_CONF_UNSET;
     conf->frags_per_key = NGX_CONF_UNSET_UINT;
@@ -2341,6 +2454,11 @@ ngx_rtmp_hls_merge_app_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_size_value(conf->audio_buffer_size, prev->audio_buffer_size,
                               NGX_RTMP_HLS_BUFSIZE);
     ngx_conf_merge_value(conf->cleanup, prev->cleanup, 1);
+    ngx_conf_merge_value(conf->variant_dynamic, prev->variant_dynamic, 0);
+    ngx_conf_merge_sec_value(conf->variant_timeout, prev->variant_timeout, 15);
+    if (conf->variant_dynamic && conf->variant_timeout == 0) {
+        return "hls_variant_timeout must be positive";
+    }
     ngx_conf_merge_str_value(conf->base_url, prev->base_url, "");
     ngx_conf_merge_value(conf->granularity, prev->granularity, 0);
     ngx_conf_merge_value(conf->keys, prev->keys, 0);

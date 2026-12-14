@@ -1,0 +1,14 @@
+**
+!nginx-1.23.0.tar.gz
+!config
+!*.c
+!*.h
+!dash/
+!dash/*.c
+!dash/*.h
+!hls/
+!hls/*.c
+!hls/*.h
+!lab/
+!lab/nginx.conf
+!lab/test.sh
