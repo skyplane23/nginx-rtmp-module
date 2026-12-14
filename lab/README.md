@@ -5,8 +5,8 @@ Copiază [arhiva oficială Nginx 1.23.0](https://nginx.org/download/nginx-1.23.0
 Build-ul verifică amprenta SHA-256 a arhivei înainte de extragere.
 
 ```sh
-docker build -f lab/Dockerfile -t spass-hls-lab:dynamic .
-docker run --rm --network none spass-hls-lab:dynamic
+docker build -f lab/Dockerfile -t nginx-rtmp-lab:dynamic .
+docker run --rm --network none nginx-rtmp-lab:dynamic
 ```
 
 ## Configurare în fork

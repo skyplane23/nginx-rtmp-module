@@ -61,74 +61,74 @@ check_video() {
     echo "PASS $path -> $segment ($size)"
 }
 
-high=devils_high/index.m3u8
-low=devils_low/index.m3u8
-publish original/devils_high
+high=channel1_high/index.m3u8
+low=channel1_low/index.m3u8
+publish original/channel1_high
 control=$publisher
-publish dynamic/devils_high
+publish dynamic/channel1_high
 hd=$publisher
-expect original/devils "$low,$high"
+expect original/channel1 "$low,$high"
 [[ $(status "original/$low") == 404 ]]
 echo 'PASS reproduced dangling 540p link in the original master'
 stop "$control"
-expect dynamic/devils "$high"
+expect dynamic/channel1 "$high"
 check_video "dynamic/$high" 1280x720
-timeout 12 ffmpeg -nostdin -loglevel error -xerror -i "$base/dynamic/devils.m3u8" \
+timeout 12 ffmpeg -nostdin -loglevel error -xerror -i "$base/dynamic/channel1.m3u8" \
     -frames:v 5 -f null -
 echo 'PASS decoded five frames via the 720p-only master'
 
 # A recently touched playlist without its segment must not be advertised.
-mkdir -p "$root/dynamic/devils_low"
-chown www-data:www-data "$root/dynamic/devils_low"
+mkdir -p "$root/dynamic/channel1_low"
+chown www-data:www-data "$root/dynamic/channel1_low"
 printf '#EXTM3U\n#EXTINF:1.0,\n999999.ts\n' >"$root/dynamic/$low"
-master="$root/dynamic/devils.m3u8"
+master="$root/dynamic/channel1.m3u8"
 before=$(stat -c %y "$master")
 for i in {1..20}; do
     [[ $(stat -c %y "$master") != "$before" ]] && break
     sleep 0.1
 done
 [[ $(stat -c %y "$master") != "$before" ]]
-[[ $(curl -fsS "$base/dynamic/devils.m3u8" | grep -v '^#') == "$high" ]]
+[[ $(curl -fsS "$base/dynamic/channel1.m3u8" | grep -v '^#') == "$high" ]]
 echo 'PASS excluded fresh playlist referencing a missing segment'
 rm "$root/dynamic/$low"
 
-publish dynamic/devils_low
+publish dynamic/channel1_low
 sd=$publisher
-expect dynamic/devils "$low,$high"
+expect dynamic/channel1 "$low,$high"
 check_video "dynamic/$low" 960x540
-publish dynamic/football1_high
-football=$publisher
-expect dynamic/football1 football1_high/index.m3u8
-expect dynamic/devils "$low,$high"
-stop "$football"
+publish dynamic/channel2_high
+second_channel=$publisher
+expect dynamic/channel2 channel2_high/index.m3u8
+expect dynamic/channel1 "$low,$high"
+stop "$second_channel"
 kill -STOP "$sd"
-expect dynamic/devils "$high"
+expect dynamic/channel1 "$high"
 [[ -f "$root/dynamic/$low" ]]
 echo 'PASS stalled 540p excluded while its playlist still exists'
 kill -CONT "$sd"
-expect dynamic/devils "$low,$high"
+expect dynamic/channel1 "$low,$high"
 stop "$hd"
-expect dynamic/devils "$low"
+expect dynamic/channel1 "$low"
 check_video "dynamic/$low" 960x540
-publish dynamic/devils_high
+publish dynamic/channel1_high
 hd=$publisher
-expect dynamic/devils "$low,$high"
+expect dynamic/channel1 "$low,$high"
 stop "$sd"
-expect dynamic/devils "$high"
+expect dynamic/channel1 "$high"
 stop "$hd"
 
-publish flat/football1_high
+publish flat/channel2_high
 flat=$publisher
-expect flat/football1 football1_high.m3u8
-publish flat/football1_low
+expect flat/channel2 channel2_high.m3u8
+publish flat/channel2_low
 flatlow=$publisher
-expect flat/football1 football1_low.m3u8,football1_high.m3u8
-check_video flat/football1_high.m3u8 1280x720
+expect flat/channel2 channel2_low.m3u8,channel2_high.m3u8
+check_video flat/channel2_high.m3u8 1280x720
 stop "$flatlow"
 stop "$flat"
 
 for i in {1..30}; do
-    if [[ $(status dynamic/devils.m3u8) == 404 ]]; then
+    if [[ $(status dynamic/channel1.m3u8) == 404 ]]; then
         echo 'PASS default HLS cleanup removed the idle master (HTTP 404)'
         exit 0
     fi

@@ -3,18 +3,73 @@
 
 ### Dynamic HLS variants
 
-This fork can omit unavailable renditions from live HLS master playlists.
-Enable filtering in the RTMP application alongside its existing `hls_variant` entries.
+With `hls_variant_dynamic on`, each channel's master playlist lists only the
+variants that appear live on disk. For example, if an encoder publishes only
+`channel1_high`, a player opening `channel1.m3u8` sees only 720p. It can start
+playback without first requesting a missing 540p playlist.
+
+Filtering is **off by default**. With filtering off, the master lists every
+configured `hls_variant` whenever a matching stream publishes, even if some
+variants have never started.
+
+#### Configuration
+
+Add these settings to an RTMP `server` block. The encoder supplies each
+quality as a separate stream. The module groups streams by their shared
+name and preserves the order of the configured suffixes.
 
 ```nginx
-hls_variant_dynamic on;
-hls_variant_timeout 15s;
+application live {
+    live on;
+    hls on;
+    hls_path /mnt/hls;
+    hls_nested on;
+
+    hls_variant_dynamic on;
+    hls_variant_timeout 15s;
+    hls_variant _low  BANDWIDTH=2000000,RESOLUTION=960x540;
+    hls_variant _high BANDWIDTH=3000000,RESOLUTION=1280x720;
+}
 ```
 
-Filtering defaults to off. Each media playlist update refreshes the master.
-Other variants must have a recent playlist and a nonempty final TS segment.
-If all publishers stop, normal HLS cleanup handles the remaining files.
-See the [Docker integration tests and configuration notes](lab/README.md).
+#### What players see
+
+| Published streams | Entries in `channel1.m3u8` after filtering |
+| --- | --- |
+| Only `channel1_high` | `channel1_high/index.m3u8` (720p) |
+| Both | `channel1_low/index.m3u8` (540p), then `channel1_high/index.m3u8` (720p) |
+| Only `channel1_low` | `channel1_low/index.m3u8` (540p) |
+
+The same filtering works with `hls_nested off`, which uses paths such as
+`channel1_high.m3u8`. Each channel is evaluated independently.
+
+#### When the list changes
+
+Every time a variant writes its media playlist, the module rebuilds the
+channel's master playlist. The publishing variant qualifies once it has a
+segment. For each other variant, the module checks that its local playlist
+is younger than `hls_variant_timeout` and that the last referenced `.ts`
+file exists and is nonempty. These checks run when the playlist is written,
+so viewers incur no extra HTTP requests for availability checks.
+
+* **A variant stalls.** If its files remain on disk, it drops out on the
+  first master update after the timeout expires. A missing playlist or final
+  segment excludes it on the next update, even before the timeout.
+* **A variant returns.** It reappears when it publishes a playlist with a
+  segment. The master URL stays the same.
+* **All variants stop.** No publisher remains to refresh the master. With
+  `hls_cleanup on`, normal HLS cleanup eventually removes the stale files.
+  With cleanup disabled, the last master can remain on disk indefinitely.
+
+The timeout defaults to **15 seconds**. Set it above the longest normal gap
+between playlist updates, allowing for keyframe spacing and encoder delays.
+For example, with a 15-second timeout and updates every 5 seconds, a variant
+that stalls can remain listed for roughly 15–20 seconds.
+
+Players that cache the master may need to reopen the stream to see changes.
+Filtering alone cannot guarantee a seamless switch during playback.
+
+See the [Docker integration tests](lab/README.md) for a reproducible example.
 
 
 ### Project blog
