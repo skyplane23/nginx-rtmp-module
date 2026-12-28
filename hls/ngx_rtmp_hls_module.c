@@ -78,6 +78,23 @@ typedef struct {
     ngx_buf_t                          *aframe;
     uint64_t                            aframe_pts;
 
+    uint64_t                            audio_ts;
+    uint64_t                            video_ts;
+    uint64_t                            forced;
+    uint64_t                            empty;
+    uint64_t                            skipped;
+    ngx_msec_t                          last_force;
+    ngx_msec_t                          last_report;
+    ngx_msec_t                          last_suspend;
+    ngx_msec_t                          last_resume;
+    ngx_uint_t                          suspensions;
+    ngx_uint_t                          resumptions;
+    unsigned                            have_audio:1;
+    unsigned                            have_video:1;
+    unsigned                            suspended:1;
+    unsigned                            stable:3;
+    unsigned                            summary_sent:1;
+
     ngx_rtmp_hls_variant_t             *var;
 } ngx_rtmp_hls_ctx_t;
 
@@ -109,6 +126,9 @@ typedef struct {
     ngx_flag_t                          cleanup;
     ngx_array_t                        *variant;
     ngx_flag_t                          variant_dynamic;
+    ngx_flag_t                          variant_health;
+    ngx_flag_t                          fragment_guard;
+    ngx_flag_t                          diagnostics;
     time_t                              variant_timeout;
     ngx_str_t                           base_url;
     ngx_int_t                           granularity;
@@ -268,6 +288,27 @@ static ngx_command_t ngx_rtmp_hls_commands[] = {
       offsetof(ngx_rtmp_hls_app_conf_t, variant_dynamic),
       NULL },
 
+    { ngx_string("hls_variant_health"),
+      NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_RTMP_APP_CONF_OFFSET,
+      offsetof(ngx_rtmp_hls_app_conf_t, variant_health),
+      NULL },
+
+    { ngx_string("hls_fragment_guard"),
+      NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_RTMP_APP_CONF_OFFSET,
+      offsetof(ngx_rtmp_hls_app_conf_t, fragment_guard),
+      NULL },
+
+    { ngx_string("hls_diagnostics"),
+      NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_RTMP_APP_CONF_OFFSET,
+      offsetof(ngx_rtmp_hls_app_conf_t, diagnostics),
+      NULL },
+
     { ngx_string("hls_variant_timeout"),
       NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_TAKE1,
       ngx_conf_set_sec_slot,
@@ -420,8 +461,8 @@ ngx_rtmp_hls_variant_active(ngx_rtmp_session_t *s, ngx_rtmp_hls_variant_t *var)
     ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_hls_module);
     hacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_hls_module);
 
-    /* The publisher just atomically installed its own media playlist. */
-    if (var == ctx->var) {
+    /* With health checks, every worker evaluates the same published files. */
+    if (!hacf->variant_health && var == ctx->var) {
         return ctx->nfrags != 0;
     }
 
@@ -463,6 +504,22 @@ ngx_rtmp_hls_variant_active(ngx_rtmp_session_t *s, ngx_rtmp_hls_variant_t *var)
     }
 
     end = tail + size - 4;
+    if (hacf->variant_health) {
+        /* Our writer always emits #EXTINF:seconds.mmm, before the URI. */
+        for (p = end; p > tail && p[-1] != '\n'; p--) { /* URI */ }
+        if (p == tail) {
+            return 0;
+        }
+        end = p - 1;
+        for (p = end; p > tail && p[-1] != '\n'; p--) { /* EXTINF */ }
+        if (end - p < 14 || ngx_strncmp(p, "#EXTINF:", 8) != 0 ||
+            end[-1] != ',' || ngx_atofp(p + 8, end - p - 9, 3) <= 0)
+        {
+            return 0;
+        }
+        end = tail + size - 4;
+        p = path + len + var->suffix.len;
+    }
     id = end;
     while (id > tail && id[-1] >= '0' && id[-1] <= '9') {
         id--;
@@ -478,7 +535,8 @@ ngx_rtmp_hls_variant_active(ngx_rtmp_session_t *s, ngx_rtmp_hls_variant_t *var)
     ngx_memcpy(p, ".ts", sizeof(".ts"));
 
     return ngx_file_info(path, &fi) != NGX_FILE_ERROR
-           && ngx_is_file(&fi) && ngx_file_size(&fi) > 0;
+           && ngx_is_file(&fi)
+           && ngx_file_size(&fi) > (hacf->variant_health ? 2 * 188 : 0);
 }
 
 
@@ -491,7 +549,7 @@ ngx_rtmp_hls_write_variant_playlist(ngx_rtmp_session_t *s)
     ssize_t                   rc;
     ngx_fd_t                  fd;
     ngx_str_t                *arg;
-    ngx_uint_t                n, k;
+    ngx_uint_t                n, k, listed;
     ngx_rtmp_hls_ctx_t       *ctx;
     ngx_rtmp_hls_variant_t   *var;
     ngx_rtmp_hls_app_conf_t  *hacf;
@@ -522,6 +580,7 @@ ngx_rtmp_hls_write_variant_playlist(ngx_rtmp_session_t *s)
         return NGX_ERROR;
     }
 
+    listed = 0;
     var = hacf->variant->elts;
     for (n = 0; n < hacf->variant->nelts; n++, var++)
     {
@@ -529,6 +588,7 @@ ngx_rtmp_hls_write_variant_playlist(ngx_rtmp_session_t *s)
             continue;
         }
 
+        listed++;
         p = buffer;
         last = buffer + sizeof(buffer);
 
@@ -564,6 +624,17 @@ ngx_rtmp_hls_write_variant_playlist(ngx_rtmp_session_t *s)
     }
 
     ngx_close_file(fd);
+
+    if (hacf->variant_health && listed == 0) {
+        /* Do not leave a stale or empty master when both renditions fail. */
+        ngx_delete_file(ctx->var_playlist_bak.data);
+        if (ngx_delete_file(ctx->var_playlist.data) == NGX_FILE_ERROR &&
+            ngx_errno != NGX_ENOENT)
+        {
+            return NGX_ERROR;
+        }
+        return NGX_OK;
+    }
 
     if (ngx_rtmp_hls_rename_file(ctx->var_playlist_bak.data,
                                  ctx->var_playlist.data)
@@ -694,6 +765,17 @@ ngx_rtmp_hls_write_playlist(ngx_rtmp_session_t *s)
         }
     }
 
+    if (hacf->variant_health && ctx->suspended) {
+        /* A trailing comment keeps the last valid window for continuous
+         * restore but makes it ineligible to all master writers. */
+        static const char marker[] = "# suspended\n";
+        if (ngx_write_fd(fd, (u_char *) marker, sizeof(marker) - 1)
+            != sizeof(marker) - 1)
+        {
+            ngx_close_file(fd);
+            return NGX_ERROR;
+        }
+    }
     ngx_close_file(fd);
 
     if (ngx_rtmp_hls_rename_file(ctx->playlist_bak.data, ctx->playlist.data)
@@ -919,6 +1001,8 @@ static ngx_int_t
 ngx_rtmp_hls_close_fragment(ngx_rtmp_session_t *s)
 {
     ngx_rtmp_hls_ctx_t         *ctx;
+    ngx_rtmp_hls_app_conf_t    *hacf;
+    ngx_rtmp_hls_frag_t        *f;
 
     ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_hls_module);
     if (ctx == NULL || !ctx->opened) {
@@ -931,6 +1015,17 @@ ngx_rtmp_hls_close_fragment(ngx_rtmp_session_t *s)
     ngx_rtmp_mpegts_close_file(&ctx->file);
 
     ctx->opened = 0;
+
+    hacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_hls_module);
+    f = ngx_rtmp_hls_get_frag(s, ctx->nfrags);
+    if (f->duration <= 0) {
+        ctx->empty++;
+        if (hacf->fragment_guard) {
+            /* Never advance the published sequence for an empty fragment. */
+            ngx_delete_file(ctx->stream.data);
+            return NGX_OK;
+        }
+    }
 
     ngx_rtmp_hls_next_frag(s);
 
@@ -1604,6 +1699,20 @@ ngx_rtmp_hls_close_stream(ngx_rtmp_session_t *s, ngx_rtmp_close_stream_t *v)
 
     ngx_rtmp_hls_close_fragment(s);
 
+    /* A publisher may send closeStream before the transport disconnects. */
+    if (hacf->diagnostics && !ctx->summary_sent &&
+        (ctx->forced || ctx->empty || ctx->suspensions))
+    {
+        ctx->summary_sent = 1;
+        ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                      "hls event=summary pid=%P connection=%uA forced=%uL "
+                      "empty=%uL skipped=%uL suspended=%ui resumed=%ui "
+                      "sequence=%uL",
+                      ngx_pid, s->connection->number, ctx->forced, ctx->empty,
+                      ctx->skipped, ctx->suspensions, ctx->resumptions,
+                      ctx->frag + ctx->nfrags);
+    }
+
 next:
     return next_close_stream(s, v);
 }
@@ -1669,36 +1778,168 @@ ngx_rtmp_hls_parse_aac_header(ngx_rtmp_session_t *s, ngx_uint_t *objtype,
 }
 
 
+/* Keep the original warning by default. In diagnostic mode use only numeric
+ * identifiers, not the stream key, and bound output per publisher. */
 static void
+ngx_rtmp_hls_report(ngx_rtmp_session_t *s, ngx_rtmp_hls_ctx_t *ctx,
+    const char *event, ngx_uint_t audio, uint64_t ts, int64_t delta)
+{
+    ngx_log_error(NGX_LOG_WARN, ngx_cycle->log, 0,
+                  "hls event=%s pid=%P connection=%uA track=%s ts_ms=%uL "
+                  "frag_ms=%uL delta_ms=%L forced=%uL empty=%uL skipped=%uL "
+                  "sequence=%uL paired=%i skew_ms=%L",
+                  event, ngx_pid, s->connection->number,
+                  audio ? "audio" : "video", ts / 90, ctx->frag_ts / 90,
+                  delta / 90, ctx->forced, ctx->empty, ctx->skipped,
+                  ctx->frag + ctx->nfrags,
+                  (ngx_int_t) (ctx->have_audio && ctx->have_video),
+                  ctx->have_audio && ctx->have_video ?
+                  ((int64_t) ctx->audio_ts - (int64_t) ctx->video_ts) / 90 :
+                  (int64_t) 0);
+}
+
+
+/* A single clock jump may be a valid discontinuity. Never keep toggling
+ * between incompatible tracks or reopen a video stream on an audio packet.
+ * The guard sees raw media timestamps before AAC buffering or TS writes. */
+static ngx_int_t
+ngx_rtmp_hls_guard(ngx_rtmp_session_t *s, ngx_rtmp_hls_ctx_t *ctx,
+    ngx_rtmp_hls_app_conf_t *hacf, uint64_t ts, ngx_uint_t audio,
+    ngx_int_t boundary, ngx_int_t force, int64_t step)
+{
+    int64_t    skew;
+    ngx_int_t  mismatch, repeat, publish;
+
+    skew = (int64_t) ctx->audio_ts - (int64_t) ctx->video_ts;
+    mismatch = ctx->have_audio && ctx->have_video &&
+               (skew > 90000 || skew < -90000);
+    repeat = ctx->forced > 1 && ngx_current_msec - ctx->last_force < 1000;
+
+    if (!ctx->suspended && (force || (!ctx->opened && mismatch))) {
+        if (!mismatch && !repeat && boundary) {
+            return NGX_OK;
+        }
+
+        ctx->suspended = 1;
+        ctx->suspensions++;
+        if (hacf->diagnostics && (ctx->suspensions == 1 ||
+            ngx_current_msec - ctx->last_suspend >= 5000))
+        {
+            ngx_rtmp_hls_report(s, ctx, "suspend", audio, ts,
+                                (int64_t) ts - (int64_t) ctx->frag_ts);
+            ctx->last_suspend = ngx_current_msec;
+        }
+        ctx->stable = 0;
+        if (ctx->aframe) {
+            ctx->aframe->pos = ctx->aframe->last = ctx->aframe->start;
+        }
+        ctx->aframe_base = ctx->aframe_num = 0;
+        publish = ctx->opened &&
+                  ngx_rtmp_hls_get_frag(s, ctx->nfrags)->duration > 0;
+        if (ctx->opened) {
+            ngx_rtmp_hls_close_fragment(s);
+        }
+        if (!publish && ctx->var && hacf->variant_health && ctx->nfrags) {
+            /* Also mark a previously restored window or an aborted tail. */
+            ngx_rtmp_hls_write_playlist(s);
+        }
+    }
+
+    if (!ctx->suspended) {
+        return NGX_OK;
+    }
+
+    if (mismatch || step <= 0 || step > 90000) {
+        ctx->stable = 0;
+    } else if (ctx->stable < 3) {
+        ctx->stable++;
+    }
+
+    if (ctx->stable < 3 || !boundary) {
+        ctx->skipped++;
+        return NGX_AGAIN;
+    }
+
+    ctx->suspended = 0;
+    ctx->resumptions++;
+    if (hacf->diagnostics && (ctx->resumptions == 1 ||
+        ngx_current_msec - ctx->last_resume >= 5000))
+    {
+        ngx_rtmp_hls_report(s, ctx, "resume", audio, ts,
+                            (int64_t) ts - (int64_t) ctx->frag_ts);
+        ctx->last_resume = ngx_current_msec;
+    }
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_rtmp_hls_update_fragment(ngx_rtmp_session_t *s, uint64_t ts,
-    ngx_int_t boundary, ngx_uint_t flush_rate)
+    ngx_int_t boundary, ngx_uint_t audio)
 {
     ngx_rtmp_hls_ctx_t         *ctx;
     ngx_rtmp_hls_app_conf_t    *hacf;
     ngx_rtmp_hls_frag_t        *f;
     ngx_msec_t                  ts_frag_len;
-    ngx_int_t                   same_frag, force,discont;
+    ngx_int_t                   same_frag, force, discont, rc;
     ngx_buf_t                  *b;
-    int64_t                     d;
+    int64_t                     d, step;
 
     hacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_hls_module);
     ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_hls_module);
     f = NULL;
+    d = 0;
     force = 0;
     discont = 1;
 
+    step = 0;
+    if (hacf->fragment_guard || hacf->diagnostics) {
+        if (audio) {
+            step = (int64_t) ts - (int64_t) ctx->audio_ts;
+            ctx->audio_ts = ts;
+            ctx->have_audio = 1;
+        } else {
+            step = (int64_t) ts - (int64_t) ctx->video_ts;
+            ctx->video_ts = ts;
+            ctx->have_video = 1;
+        }
+    }
+
     if (ctx->opened) {
         f = ngx_rtmp_hls_get_frag(s, ctx->nfrags);
-        d = (int64_t) (ts - ctx->frag_ts);
+        d = (int64_t) ts - (int64_t) ctx->frag_ts;
 
         if (d > (int64_t) hacf->max_fraglen * 90 || d < -90000) {
-            ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
-                          "hls: force fragment split: %.3f sec, ", d / 90000.);
+            ctx->forced++;
+            if (!hacf->diagnostics) {
+                ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
+                              "hls: force fragment split: %.3f sec, ", d / 90000.);
+            } else if (ctx->forced == 1 ||
+                       ngx_current_msec - ctx->last_report >= 5000)
+            {
+                ngx_rtmp_hls_report(s, ctx, "timestamp_jump", audio,
+                                    ts, d);
+                ctx->last_report = ngx_current_msec;
+            }
             force = 1;
 
         } else {
-            f->duration = (ts - ctx->frag_ts) / 90000.;
+            /* A late packet must not turn a negative delta into uint64_t
+             * seconds or shorten a previously measured duration. */
+            if (d > 0 && d / 90000. > f->duration) {
+                f->duration = d / 90000.;
+            }
             discont = 0;
+        }
+    }
+
+    if (hacf->fragment_guard) {
+        rc = ngx_rtmp_hls_guard(s, ctx, hacf, ts, audio, boundary, force, step);
+        if (force) {
+            ctx->last_force = ngx_current_msec;
+        }
+        if (rc != NGX_OK) {
+            return rc;
         }
     }
 
@@ -1733,11 +1974,13 @@ ngx_rtmp_hls_update_fragment(ngx_rtmp_session_t *s, uint64_t ts,
 
     b = ctx->aframe;
     if (ctx->opened && b && b->last > b->pos &&
-        ctx->aframe_pts + (uint64_t) hacf->max_audio_delay * 90 / flush_rate
+        ctx->aframe_pts + (uint64_t) hacf->max_audio_delay * 90 / (audio ? 2 : 1)
         < ts)
     {
         ngx_rtmp_hls_flush_audio(s);
     }
+
+    return NGX_OK;
 }
 
 
@@ -1853,7 +2096,11 @@ ngx_rtmp_hls_audio(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
      * do it in video handler
      */
 
-    ngx_rtmp_hls_update_fragment(s, pts, codec_ctx->avc_header == NULL, 2);
+    if (ngx_rtmp_hls_update_fragment(s, pts, codec_ctx->avc_header == NULL, 1)
+        != NGX_OK)
+    {
+        return NGX_OK;
+    }
 
     if (b->last + size > b->end) {
         ngx_rtmp_hls_flush_audio(s);
@@ -2138,7 +2385,9 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     boundary = frame.key && (codec_ctx->aac_header == NULL || !ctx->opened ||
                              (b && b->last > b->pos));
 
-    ngx_rtmp_hls_update_fragment(s, frame.dts, boundary, 1);
+    if (ngx_rtmp_hls_update_fragment(s, frame.dts, boundary, 0) != NGX_OK) {
+        return NGX_OK;
+    }
 
     if (!ctx->opened) {
         return NGX_OK;
@@ -2418,6 +2667,9 @@ ngx_rtmp_hls_create_app_conf(ngx_conf_t *cf)
     conf->audio_buffer_size = NGX_CONF_UNSET_SIZE;
     conf->cleanup = NGX_CONF_UNSET;
     conf->variant_dynamic = NGX_CONF_UNSET;
+    conf->variant_health = NGX_CONF_UNSET;
+    conf->fragment_guard = NGX_CONF_UNSET;
+    conf->diagnostics = NGX_CONF_UNSET;
     conf->variant_timeout = NGX_CONF_UNSET;
     conf->granularity = NGX_CONF_UNSET;
     conf->keys = NGX_CONF_UNSET;
@@ -2455,6 +2707,12 @@ ngx_rtmp_hls_merge_app_conf(ngx_conf_t *cf, void *parent, void *child)
                               NGX_RTMP_HLS_BUFSIZE);
     ngx_conf_merge_value(conf->cleanup, prev->cleanup, 1);
     ngx_conf_merge_value(conf->variant_dynamic, prev->variant_dynamic, 0);
+    ngx_conf_merge_value(conf->variant_health, prev->variant_health, 0);
+    ngx_conf_merge_value(conf->fragment_guard, prev->fragment_guard, 0);
+    ngx_conf_merge_value(conf->diagnostics, prev->diagnostics, 0);
+    if (conf->variant_health && !conf->variant_dynamic) {
+        return "hls_variant_health requires hls_variant_dynamic on";
+    }
     ngx_conf_merge_sec_value(conf->variant_timeout, prev->variant_timeout, 15);
     if (conf->variant_dynamic && conf->variant_timeout == 0) {
         return "hls_variant_timeout must be positive";

@@ -1,5 +1,11 @@
 # Test local pentru variante HLS dinamice
 
+Pentru protecția la tăieri repetate, filtrarea segmentelor invalide și
+comparația dintre `plain` și `aligned`, vezi [configurarea și rezultatele](guard.md).
+
+Pentru testele separate de timestampuri RTMP și de sincronizare LOW/HIGH,
+vezi [diagnosticul și comenzile de reproducere](timing.md).
+
 Copiază [arhiva oficială Nginx 1.23.0](https://nginx.org/download/nginx-1.23.0.tar.gz)
 în rădăcina fork-ului și rulează comenzile de mai jos cu Docker în mod Linux.
 Build-ul verifică amprenta SHA-256 a arhivei înainte de extragere.
