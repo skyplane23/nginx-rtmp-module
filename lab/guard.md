@@ -1,8 +1,8 @@
 # Protecția HLS la salturi de timestamp
 
-Modificarea este locală. Nu schimbă sursa RTMP, autentificarea, limita de
-dispozitive sau configurația encoderului. Niciun test nu folosește un client
-real. Cele trei opțiuni noi sunt implicit oprite. Corecția duratei se aplică
+Modificarea nu schimbă sursa RTMP, autentificarea, limita de dispozitive sau
+configurația encoderului. Testele de laborator nu folosesc un client real.
+Cele trei opțiuni noi sunt implicit oprite. Corecția duratei se aplică
 și cu ele oprite. Un pachet întârziat nu mai transformă o diferență negativă
 într-o durată enormă, iar o durată deja măsurată nu mai scade.
 
@@ -23,7 +23,8 @@ hls_variant_health on;
   apare un rezumat dacă s-au detectat anomalii. PID-ul și ID-ul conexiunii
   permit corelarea. Valorile sunt cele primite de HLS după parsarea RTMP.
   `skew_ms` reprezintă audio minus video când `paired=1`. `forced` numără
-  solicitările de tăiere forțată, `empty` fragmentele cu durată zero,
+  solicitările de tăiere forțată, `empty` fragmentele cu durată zero sau
+  pe care protecția le elimină pentru lipsa conținutului media necesar,
   `skipped` mesajele omise, `sequence` poziția următorului fragment, diferită
   de primul număr din fereastra publicată. Evenimentele noi nu includ URL,
   numele fluxului sau IP-ul. Sunt de nivel `warn`.
@@ -34,7 +35,11 @@ hls_variant_health on;
   fragmentul curent, golește tamponul AAC și suspendă scrierea. Consideră
   repetate cererile de tăiere la mai puțin de o secundă de timp real.
   La pornire verifică și diferența dintre piste înainte de primul fragment.
-  Elimină fragmentele cu durata zero fără să avanseze secvența.
+  Elimină fragmentele cu durata zero sau fără pachete media scrise.
+  Dacă primul cadru video provoacă suspendarea, elimină și fragmentul
+  care conține doar audio de pe ceasul incompatibil. În aceste cazuri
+  secvența rămâne pe loc. O publicare exclusiv audio își poate scrie
+  ultimele date AAC la deconectare, inclusiv fără mesajul RTMP de final.
 - **Reluare.** Se cer trei mesaje consecutive cu progres pe pista lor de cel
   mult o secundă și diferență între piste de cel mult o secundă, apoi un
   cadru-cheie pentru video sau o limită audio la fluxul exclusiv audio.
@@ -82,6 +87,25 @@ Duratele mari sunt de conținut trimis accelerat.
 | Decalaj în ambele sensuri între 2 și 4,5 s | Reluare la 5 s, verificare cadru-cheie și decodare video în același flux. |
 | RTMP cu antete 0, 1, 2, 3 și delta extinsă la 1 și 2 | Traversarea normală a limitei de 24 biți nu produce avalanșa. Saltul injectat produce o singură discontinuitate suplimentară. |
 | Două procese worker, 12 publicări concurente | Cele 6 mastere conțin ambele variante după recuperare. |
+
+### Audio înaintea primului cadru video · 28 decembrie 2026
+
+[Testul de regresie](guard.sh) trimite 5 sau 24 de marcaje AAC înainte
+de antetul AVC, cu ceasul audio avansat cu 50 331 648 ms. Durata crește
+în timp ce datele audio pot fi încă în tampon.
+
+| Pornire | Build 5416e5f | Cu protecția corectată |
+|---|---|---|
+| 5 marcaje | 0,085 s, 376 B, doar PAT și PMT | Niciun TS publicat |
+| 24 de marcaje | 0,490 s, 752 B, audio fără video | Niciun TS publicat |
+
+Pe o fereastră nouă, LOW lipsește din master cât timp este suspendat.
+După resincronizare, primul segment video se poate decoda și are ID 0.
+La o pornire defectă cu `hls_continuous on`, testul verifică păstrarea
+ferestrei anterioare, marcarea ei ca suspendată și reluarea fără salt
+de secvență. Separat, o publicare exclusiv audio cu aceeași durată
+de 0,085 s produce un TS cu pachete media. Testul verifică scrierea
+acestor pachete, fără să valideze decodarea audio.
 
 ### Alinierea LOW și HIGH
 

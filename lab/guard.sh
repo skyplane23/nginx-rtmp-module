@@ -78,6 +78,42 @@ publish skew_low 0 33554432
 grep -qx '# suspended' "$root/skew_low/index.m3u8"
 echo 'PASS restored window is also withdrawn on a bad restart'
 
+# US West: AAC arrives before the AVC config. Five ticks give 0.085 s
+# with only PAT/PMT; 24 ticks flush some AAC before the first video packet.
+for ticks in 5 24; do
+    pair=lead$ticks
+    low=${pair}_low
+    # Same arrival order with synchronized clocks must keep HIGH playable.
+    AUDIO_LEAD_TICKS=$ticks publish "${pair}_high" 12000000 0
+    check_video "$root/${pair}_high/0.ts"
+    AUDIO_LEAD_TICKS=$ticks publish "$low" 12000000 50331648
+    [[ ! -e "$root/$low/index.m3u8" ]]
+    [[ -z $(find "$root/$low" -name '*.ts' -print -quit) ]]
+    [[ $(grep "^$pair" "$root/$pair.m3u8") == "${pair}_high/index.m3u8" ]]
+    tail -1 /tmp/err.log | grep -Eq 'forced=1 empty=1 .* suspended=1 resumed=0 sequence=0$'
+
+    # A rejected opening must not consume id 0, even on in-session recovery.
+    AUDIO_LEAD_TICKS=$ticks SKEW_UNTIL=4500 publish "$low" 12000000 50331648
+    grep -qx '0.ts' "$root/$low/index.m3u8"
+    grep -qx "$low/index.m3u8" "$root/$pair.m3u8"
+    check_video "$root/$low/0.ts"
+
+    # On a restart mark the previous window suspended without appending a
+    # broken tail. Another worker must not advertise it on a HIGH rewrite.
+    cp "$root/$low/index.m3u8" /tmp/before.m3u8
+    AUDIO_LEAD_TICKS=$ticks publish "$low" 12000000 50331648
+    grep -qx '# suspended' "$root/$low/index.m3u8"
+    sed '$d' "$root/$low/index.m3u8" | cmp /tmp/before.m3u8 -
+    [[ ! -e "$root/$low/2.ts" ]]
+    [[ $(grep "^$pair" "$root/$pair.m3u8") == "${pair}_high/index.m3u8" ]]
+    publish "${pair}_high"
+    [[ $(grep "^$pair" "$root/$pair.m3u8") == "${pair}_high/index.m3u8" ]]
+    publish "$low"
+    check_video "$root/$low/2.ts"
+    grep -qx "$low/index.m3u8" "$root/$pair.m3u8"
+    echo "PASS AAC lead ($ticks ticks): no residual, recovery and continuous restart"
+done
+
 publish pair_high
 SKEW_FROM=6500 publish pair_low 0 33554432
 grep -qx '# suspended' "$root/pair_low/index.m3u8"
@@ -124,6 +160,17 @@ AUDIO_ONLY=1 publish audio_low
 [[ $(grep -c '^#EXTINF:' "$root/audio_low/index.m3u8") == 3 ]]
 check_video "$root/video_low/1.ts"
 echo 'PASS compressed headers, extended deltas, single jump and single-track inputs'
+
+# A short audio-only input has the same 85 ms duration as the rejected
+# fragment but must flush its pending AAC on a normal disconnect.
+ffmpeg -nostdin -loglevel error -i /tmp/video.flv -c copy -t 0.11 /tmp/brief.flv
+AUDIO_ONLY=1 perl timing-publisher.pl brief_low 0 0 </tmp/brief.flv
+grep -qx '#EXTINF:0.085,' "$root/brief_low/index.m3u8"
+[[ $(stat -c %s "$root/brief_low/0.ts") -gt 376 ]]
+grep -qx 'brief_low/index.m3u8' "$root/brief.m3u8"
+VIDEO_ONLY=1 perl timing-publisher.pl brief_high 0 0 </tmp/brief.flv
+check_video "$root/brief_high/0.ts"
+echo 'PASS short audio-only and video-only tails with media'
 
 pids=()
 for i in {1..6}; do

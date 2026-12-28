@@ -50,6 +50,8 @@ typedef struct {
 
 typedef struct {
     unsigned                            opened:1;
+    unsigned                            wrote_audio:1;
+    unsigned                            wrote_video:1;
 
     ngx_rtmp_mpegts_file_t              file;
 
@@ -1006,7 +1008,7 @@ ngx_rtmp_hls_close_fragment(ngx_rtmp_session_t *s)
 
     ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_hls_module);
     if (ctx == NULL || !ctx->opened) {
-        return NGX_OK;
+        return NGX_DECLINED;
     }
 
     ngx_log_debug1(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
@@ -1018,12 +1020,23 @@ ngx_rtmp_hls_close_fragment(ngx_rtmp_session_t *s)
 
     hacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_hls_module);
     f = ngx_rtmp_hls_get_frag(s, ctx->nfrags);
-    if (f->duration <= 0) {
+    /* Buffered AAC can advance the clock before the first TS media packet.
+     * If the first video packet triggers suspension, even flushed AAC belongs
+     * to the wrong timeline. Keep genuine audio-only publications. */
+    if (f->duration <= 0 ||
+        (hacf->fragment_guard && !ctx->wrote_video &&
+         (!ctx->wrote_audio || (ctx->suspended && ctx->have_video))))
+    {
         ctx->empty++;
         if (hacf->fragment_guard) {
             /* Never advance the published sequence for an empty fragment. */
-            ngx_delete_file(ctx->stream.data);
-            return NGX_OK;
+            if (ngx_delete_file(ctx->stream.data) == NGX_FILE_ERROR &&
+                ngx_errno != NGX_ENOENT)
+            {
+                ngx_log_error(NGX_LOG_ERR, s->connection->log, ngx_errno,
+                              "hls: failed to remove unpublished fragment");
+            }
+            return NGX_DECLINED;
         }
     }
 
@@ -1146,6 +1159,8 @@ ngx_rtmp_hls_open_fragment(ngx_rtmp_session_t *s, uint64_t ts,
     }
 
     ctx->opened = 1;
+    ctx->wrote_audio = 0;
+    ctx->wrote_video = 0;
 
     f = ngx_rtmp_hls_get_frag(s, ctx->nfrags);
 
@@ -1697,6 +1712,12 @@ ngx_rtmp_hls_close_stream(ngx_rtmp_session_t *s, ngx_rtmp_close_stream_t *v)
     ngx_log_debug0(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
                    "hls: close stream");
 
+    /* A short audio-only publisher may disconnect without stream EOF.
+     * Drain its pending AAC before deciding whether the tail has media. */
+    if (hacf->fragment_guard && !ctx->have_video && !ctx->suspended) {
+        ngx_rtmp_hls_flush_audio(s);
+    }
+
     ngx_rtmp_hls_close_fragment(s);
 
     /* A publisher may send closeStream before the transport disconnects. */
@@ -1808,7 +1829,7 @@ ngx_rtmp_hls_guard(ngx_rtmp_session_t *s, ngx_rtmp_hls_ctx_t *ctx,
     ngx_int_t boundary, ngx_int_t force, int64_t step)
 {
     int64_t    skew;
-    ngx_int_t  mismatch, repeat, publish;
+    ngx_int_t  mismatch, repeat, rc;
 
     skew = (int64_t) ctx->audio_ts - (int64_t) ctx->video_ts;
     mismatch = ctx->have_audio && ctx->have_video &&
@@ -1834,12 +1855,10 @@ ngx_rtmp_hls_guard(ngx_rtmp_session_t *s, ngx_rtmp_hls_ctx_t *ctx,
             ctx->aframe->pos = ctx->aframe->last = ctx->aframe->start;
         }
         ctx->aframe_base = ctx->aframe_num = 0;
-        publish = ctx->opened &&
-                  ngx_rtmp_hls_get_frag(s, ctx->nfrags)->duration > 0;
-        if (ctx->opened) {
-            ngx_rtmp_hls_close_fragment(s);
-        }
-        if (!publish && ctx->var && hacf->variant_health && ctx->nfrags) {
+        rc = ngx_rtmp_hls_close_fragment(s);
+        if (rc == NGX_DECLINED && ctx->var && hacf->variant_health &&
+            ctx->nfrags)
+        {
             /* Also mark a previously restored window or an aborted tail. */
             ngx_rtmp_hls_write_playlist(s);
         }
@@ -2020,6 +2039,8 @@ ngx_rtmp_hls_flush_audio(ngx_rtmp_session_t *s)
     if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
                       "hls: audio flush failed");
+    } else {
+        ctx->wrote_audio = 1;
     }
 
     ctx->audio_cc = frame.cc;
@@ -2399,6 +2420,9 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     if (ngx_rtmp_mpegts_write_frame(&ctx->file, &frame, &out) != NGX_OK) {
         ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
                       "hls: video frame failed");
+    } else if (frame.cc != ctx->video_cc) {
+        /* A successful call with no output NALs writes no TS packets. */
+        ctx->wrote_video = 1;
     }
 
     ctx->video_cc = frame.cc;

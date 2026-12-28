@@ -65,6 +65,12 @@ send_msg(5, 20, 1, 0, amfstr('publish') . number(0) . "\x05" .
 send_msg(4, 8, 1, 0, "\xaf\x00\x11\x90") unless $ENV{VIDEO_ONLY};
 die "FLV required" unless substr(take(*STDIN, 13), 0, 3) eq 'FLV';
 my $ticks = 0;
+# Reproduce a live relay that delivers AAC before the AVC sequence header.
+# Continue at the next tick in the normal loop, without duplicate markers.
+while ($ticks < ($ENV{AUDIO_LEAD_TICKS} // 0)) {
+    send_msg(4, 8, 1, clock_ms(int($ticks * 1024 / 48)) + $offset, "\xaf\x01");
+    $ticks++;
+}
 while (!eof(STDIN)) {
     my $h = take(*STDIN, 11);
     my $len = unpack('N', "\x00" . substr($h, 1, 3));
