@@ -9,6 +9,7 @@
 #include <ngx_rtmp.h>
 #include <ngx_rtmp_cmd_module.h>
 #include <ngx_rtmp_codec_module.h>
+#include <ngx_rtmp_bitop.h>
 #include "ngx_rtmp_mpegts.h"
 
 
@@ -31,6 +32,42 @@ static ngx_int_t ngx_rtmp_hls_ensure_directory(ngx_rtmp_session_t *s,
 
 #define NGX_RTMP_HLS_BUFSIZE            (1024*1024)
 #define NGX_RTMP_HLS_DIR_ACCESS         0744
+
+#define NGX_RTMP_HLS_NAL_SPS            7
+#define NGX_RTMP_HLS_NAL_PPS            8
+
+#define NGX_RTMP_HLS_MAX_SPS_ID         31
+#define NGX_RTMP_HLS_MAX_PPS_ID         255
+
+/* limit for one NAL, for all sets of one type and for the AVC config */
+#define NGX_RTMP_HLS_PS_SIZE            4096
+
+
+/* H.264 parameter sets of one type; ids are unique, data is contiguous */
+typedef struct {
+    ngx_uint_t                          n;
+    size_t                              size;
+    u_char                              id[NGX_RTMP_HLS_MAX_PPS_ID + 1];
+    uint16_t                            len[NGX_RTMP_HLS_MAX_PPS_ID + 1];
+    u_char                              data[NGX_RTMP_HLS_PS_SIZE];
+} ngx_rtmp_hls_ps_t;
+
+
+/* Sets known to a decoder of the RTMP stream: AVC config updated in-band */
+typedef struct {
+    ngx_rtmp_hls_ps_t                   sps;
+    ngx_rtmp_hls_ps_t                   pps;
+    ngx_uint_t                          nal_bytes;  /* 0: no usable config */
+    size_t                              config_len; /* last usable config */
+    u_char                              config[NGX_RTMP_HLS_PS_SIZE];
+    u_char                              buf[NGX_RTMP_HLS_PS_SIZE];
+    unsigned                            loaded:1;   /* config examined */
+    unsigned                            rejected:1; /* codec's one unusable */
+    unsigned                            partial:1;  /* config lacks SPS/PPS */
+    unsigned                            inband:1;   /* differs from config */
+    unsigned                            dirty:1;    /* update not written */
+    unsigned                            reported:1;
+} ngx_rtmp_hls_avc_t;
 
 
 typedef struct {
@@ -98,6 +135,7 @@ typedef struct {
     unsigned                            summary_sent:1;
 
     ngx_rtmp_hls_variant_t             *var;
+    ngx_rtmp_hls_avc_t                 *avc; /* hls_inband_sps_pps only */
 } ngx_rtmp_hls_ctx_t;
 
 
@@ -131,6 +169,7 @@ typedef struct {
     ngx_flag_t                          variant_health;
     ngx_flag_t                          fragment_guard;
     ngx_flag_t                          diagnostics;
+    ngx_flag_t                          inband_sps_pps;
     time_t                              variant_timeout;
     ngx_str_t                           base_url;
     ngx_int_t                           granularity;
@@ -309,6 +348,13 @@ static ngx_command_t ngx_rtmp_hls_commands[] = {
       ngx_conf_set_flag_slot,
       NGX_RTMP_APP_CONF_OFFSET,
       offsetof(ngx_rtmp_hls_app_conf_t, diagnostics),
+      NULL },
+
+    { ngx_string("hls_inband_sps_pps"),
+      NGX_RTMP_MAIN_CONF|NGX_RTMP_SRV_CONF|NGX_RTMP_APP_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_RTMP_APP_CONF_OFFSET,
+      offsetof(ngx_rtmp_hls_app_conf_t, inband_sps_pps),
       NULL },
 
     { ngx_string("hls_variant_timeout"),
@@ -975,6 +1021,339 @@ ngx_rtmp_hls_append_sps_pps(ngx_rtmp_session_t *s, ngx_buf_t *out)
 }
 
 
+/* Report only the first bad parameter set or AVC config of a publication. */
+static void
+ngx_rtmp_hls_report_ps(ngx_rtmp_session_t *s, ngx_rtmp_hls_avc_t *avc,
+    const char *what)
+{
+    if (avc->reported) {
+        return;
+    }
+
+    avc->reported = 1;
+
+    ngx_log_error(NGX_LOG_WARN, s->connection->log, 0,
+                  "hls: ignored malformed or too big H.264 %s", what);
+}
+
+
+/* Validate SPS/PPS NAL, drop its trailing zeros and return parameter set id */
+static ngx_int_t
+ngx_rtmp_hls_get_ps_id(ngx_uint_t type, u_char *nal, size_t *len)
+{
+    u_char                 *p, *last;
+    size_t                  skip;
+    uint64_t                id;
+    ngx_rtmp_bit_reader_t   br;
+
+    last = nal + *len;
+
+    while (last > nal && last[-1] == 0) {
+        last--;
+    }
+
+    /* SPS id follows profile, compatibility and level */
+
+    skip = (type == NGX_RTMP_HLS_NAL_SPS) ? 4 : 1;
+
+    if ((size_t) (last - nal) <= skip || (nal[0] & 0x9f) != type) {
+        return NGX_ERROR;
+    }
+
+    p = nal + skip;
+    *len = last - nal;
+
+    /*
+     * Ids never need more than 4 bytes, and emulation prevention
+     * is not possible that early in a valid NAL
+     */
+
+    ngx_rtmp_bit_init_reader(&br, p, last - p > 4 ? p + 4 : last);
+
+    id = ngx_rtmp_bit_read_golomb(&br);
+
+    if (type == NGX_RTMP_HLS_NAL_SPS) {
+        if (id > NGX_RTMP_HLS_MAX_SPS_ID) {
+            return NGX_ERROR;
+        }
+
+    } else if (id > NGX_RTMP_HLS_MAX_PPS_ID ||
+               ngx_rtmp_bit_read_golomb(&br) > NGX_RTMP_HLS_MAX_SPS_ID)
+    {
+        return NGX_ERROR;
+    }
+
+    if (ngx_rtmp_bit_read_err(&br)) {
+        return NGX_ERROR;
+    }
+
+    /* a start code inside of the NAL would split it in AnnexB output */
+
+    for (p = nal; last - p > 2; p++) {
+        if (p[0] == 0 && p[1] == 0 && p[2] <= 2) {
+            return NGX_ERROR;
+        }
+    }
+
+    return (ngx_int_t) id;
+}
+
+
+/*
+ * Add parameter set or replace the one with the same id.
+ * NGX_OK: updated, NGX_DECLINED: already known, NGX_ERROR: no room
+ */
+static ngx_int_t
+ngx_rtmp_hls_store_ps(ngx_rtmp_hls_ps_t *ps, ngx_uint_t id, u_char *nal,
+    size_t len)
+{
+    u_char      *p;
+    size_t       old;
+    ngx_uint_t   n;
+
+    p = ps->data;
+    old = 0;
+
+    for (n = 0; n < ps->n; n++) {
+        if (ps->id[n] == id) {
+            old = ps->len[n];
+            break;
+        }
+
+        p += ps->len[n];
+    }
+
+    if (old == len && ngx_memcmp(p, nal, len) == 0) {
+        return NGX_DECLINED;
+    }
+
+    if (ps->size - old + len > sizeof(ps->data)) {
+        return NGX_ERROR;
+    }
+
+    ngx_memmove(p + len, p + old, ps->data + ps->size - (p + old));
+    ngx_memcpy(p, nal, len);
+
+    ps->size = ps->size - old + len;
+    ps->id[n] = (u_char) id;
+    ps->len[n] = (uint16_t) len;
+
+    /* ids are unique and fit in u_char, so arrays cannot overflow */
+
+    if (n == ps->n) {
+        ps->n++;
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * A changed AVC config replaces the known sets. A repeated one does not:
+ * publishers resend the same stale config while in-band sets are valid.
+ * An unusable one is ignored as a whole, including its NAL length size.
+ */
+static void
+ngx_rtmp_hls_load_avc_config(ngx_rtmp_session_t *s, ngx_rtmp_hls_avc_t *avc)
+{
+    u_char                 *p, *last;
+    size_t                  size, len;
+    ngx_int_t               id;
+    ngx_uint_t              type, pass, n, found;
+    ngx_chain_t            *cl;
+    ngx_rtmp_hls_ps_t      *ps;
+    ngx_rtmp_codec_ctx_t   *codec_ctx;
+
+    codec_ctx = ngx_rtmp_get_module_ctx(s, ngx_rtmp_codec_module);
+
+    avc->loaded = 1;
+
+    last = avc->buf;
+
+    for (cl = codec_ctx->avc_header; cl; cl = cl->next) {
+        size = cl->buf->last - cl->buf->pos;
+
+        if (size > (size_t) (avc->buf + sizeof(avc->buf) - last)) {
+            goto invalid;
+        }
+
+        last = ngx_cpymem(last, cl->buf->pos, size);
+    }
+
+    size = last - avc->buf;
+
+    if (size == avc->config_len &&
+        ngx_memcmp(avc->buf, avc->config, size) == 0)
+    {
+        avc->rejected = 0;
+        return;
+    }
+
+    /* 5 bytes of FLV header, then version 1; NAL length size 3 is reserved */
+
+    if (size < 12 || avc->buf[5] != 1 || (avc->buf[9] & 0x03) == 2) {
+        goto invalid;
+    }
+
+    /* validate the whole config first, then apply it */
+
+    found = 0;
+
+    for (pass = 0; pass < 2; pass++) {
+
+        /* see ngx_rtmp_hls_append_sps_pps() for the bytes skipped */
+
+        p = avc->buf + 10;
+
+        for (type = NGX_RTMP_HLS_NAL_SPS; type <= NGX_RTMP_HLS_NAL_PPS; type++)
+        {
+            ps = (type == NGX_RTMP_HLS_NAL_SPS) ? &avc->sps : &avc->pps;
+
+            if (p >= last) {
+                goto invalid;
+            }
+
+            n = *p++;
+
+            if (type == NGX_RTMP_HLS_NAL_SPS) {
+                n &= 0x1f;
+            }
+
+            /* sets missing from the config are expected in-band */
+
+            if (pass && n) {
+                ps->n = 0;
+                ps->size = 0;
+                found++;
+            }
+
+            for ( /* void */ ; n; n--) {
+
+                if (last - p < 2) {
+                    goto invalid;
+                }
+
+                size = ((size_t) p[0] << 8) | p[1];
+                p += 2;
+
+                if ((size_t) (last - p) < size) {
+                    goto invalid;
+                }
+
+                len = size;
+
+                id = ngx_rtmp_hls_get_ps_id(type, p, &len);
+                if (id == NGX_ERROR) {
+                    goto invalid;
+                }
+
+                /* always fits: the config itself is not bigger */
+
+                if (pass) {
+                    (void) ngx_rtmp_hls_store_ps(ps, id, p, len);
+                }
+
+                p += size;
+            }
+        }
+    }
+
+    avc->config_len = last - avc->buf;
+    ngx_memcpy(avc->config, avc->buf, avc->config_len);
+
+    avc->nal_bytes = (avc->buf[9] & 0x03) + 1;
+    avc->rejected = 0;
+    avc->partial = (found != 2);
+
+    if (found == 2) {
+        avc->inband = 0;
+        avc->dirty = 0;
+    }
+
+    return;
+
+invalid:
+
+    /* codec module has already replaced its header, rely on known sets */
+
+    avc->rejected = 1;
+
+    ngx_rtmp_hls_report_ps(s, avc, "AVC config");
+}
+
+
+/* Remember in-band SPS/PPS from avc->buf, NGX_OK if it changes known sets */
+static ngx_int_t
+ngx_rtmp_hls_update_ps(ngx_rtmp_session_t *s, ngx_rtmp_hls_avc_t *avc,
+    ngx_uint_t type, size_t len)
+{
+    ngx_int_t   id, rc;
+
+    rc = NGX_ERROR;
+
+    id = ngx_rtmp_hls_get_ps_id(type, avc->buf, &len);
+
+    if (id != NGX_ERROR) {
+        rc = ngx_rtmp_hls_store_ps(type == NGX_RTMP_HLS_NAL_SPS ? &avc->sps
+                                                                : &avc->pps,
+                                   id, avc->buf, len);
+    }
+
+    if (rc == NGX_ERROR) {
+        ngx_rtmp_hls_report_ps(s, avc, "in-band SPS/PPS");
+    }
+
+    if (rc == NGX_OK) {
+        avc->inband = 1;
+        avc->dirty = 1;
+    }
+
+    return rc;
+}
+
+
+/* NGX_DECLINED: codec's AVC config is up to date or nothing better is known */
+static ngx_int_t
+ngx_rtmp_hls_append_known_ps(ngx_rtmp_hls_avc_t *avc, ngx_buf_t *out)
+{
+    u_char              *p;
+    size_t               size;
+    ngx_uint_t           i, n;
+    ngx_rtmp_hls_ps_t   *ps;
+
+    if (!avc->inband && !avc->rejected && !avc->partial) {
+        return NGX_DECLINED;
+    }
+
+    if (avc->sps.n == 0 || avc->pps.n == 0) {
+        return NGX_DECLINED;
+    }
+
+    size = avc->sps.size + avc->pps.size + (avc->sps.n + avc->pps.n) * 4;
+
+    if ((size_t) (out->end - out->last) < size) {
+        return NGX_ERROR;
+    }
+
+    for (i = 0; i < 2; i++) {
+        ps = i ? &avc->pps : &avc->sps;
+        p = ps->data;
+
+        for (n = 0; n < ps->n; n++) {
+            *out->last++ = 0;
+            *out->last++ = 0;
+            *out->last++ = 0;
+            *out->last++ = 1;
+
+            out->last = ngx_cpymem(out->last, p, ps->len[n]);
+            p += ps->len[n];
+        }
+    }
+
+    return NGX_OK;
+}
+
+
 static uint64_t
 ngx_rtmp_hls_get_fragment_id(ngx_rtmp_session_t *s, uint64_t ts)
 {
@@ -1488,6 +1867,7 @@ ngx_rtmp_hls_publish(ngx_rtmp_session_t *s, ngx_rtmp_publish_t *v)
     u_char                         *p, *pp;
     ngx_rtmp_hls_frag_t            *f;
     ngx_buf_t                      *b;
+    ngx_rtmp_hls_avc_t             *avc;
     size_t                          len;
     ngx_rtmp_hls_variant_t         *var;
     ngx_uint_t                      n;
@@ -1516,14 +1896,29 @@ ngx_rtmp_hls_publish(ngx_rtmp_session_t *s, ngx_rtmp_publish_t *v)
 
         f = ctx->frags;
         b = ctx->aframe;
+        avc = ctx->avc;
 
         ngx_memzero(ctx, sizeof(ngx_rtmp_hls_ctx_t));
 
         ctx->frags = f;
         ctx->aframe = b;
+        ctx->avc = avc;
 
         if (b) {
             b->pos = b->last = b->start;
+        }
+
+        /* parameter sets never outlive a publication */
+        if (avc) {
+            ngx_memzero(avc, sizeof(ngx_rtmp_hls_avc_t));
+        }
+    }
+
+    if (hacf->inband_sps_pps && ctx->avc == NULL) {
+        ctx->avc = ngx_pcalloc(s->connection->pool,
+                               sizeof(ngx_rtmp_hls_avc_t));
+        if (ctx->avc == NULL) {
+            return NGX_ERROR;
         }
     }
 
@@ -1943,9 +2338,10 @@ ngx_rtmp_hls_update_fragment(ngx_rtmp_session_t *s, uint64_t ts,
             force = 1;
 
         } else {
-            /* A late packet must not turn a negative delta into uint64_t
-             * seconds or shorten a previously measured duration. */
-            if (d > 0 && d / 90000. > f->duration) {
+            /* Ignore late packets from the previous fragment. At a video
+             * boundary use the actual keyframe interval for both the cut
+             * and EXTINF, even if an AAC timestamp has already passed it. */
+            if (d >= 0 && ((!audio && boundary) || d / 90000. > f->duration)) {
                 f->duration = d / 90000.;
             }
             discont = 0;
@@ -2229,7 +2625,9 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     uint32_t                        cts;
     ngx_rtmp_mpegts_frame_t         frame;
     ngx_uint_t                      nal_bytes;
-    ngx_int_t                       aud_sent, sps_pps_sent, boundary;
+    ngx_int_t                       aud_sent, sps_pps_sent, boundary, rc;
+    ngx_uint_t                      ps_pending;
+    ngx_rtmp_hls_avc_t             *avc;
     static u_char                   buffer[NGX_RTMP_HLS_BUFSIZE];
 
     hacf = ngx_rtmp_get_module_app_conf(s, ngx_rtmp_hls_module);
@@ -2266,6 +2664,14 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         return NGX_ERROR;
     }
 
+    avc = hacf->inband_sps_pps ? ctx->avc : NULL;
+
+    /* codec module has already saved the config from this message */
+
+    if (avc && (htype == 0 || !avc->loaded)) {
+        ngx_rtmp_hls_load_avc_config(s, avc);
+    }
+
     /* proceed only with PICT */
 
     if (htype != 1) {
@@ -2288,9 +2694,11 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     out.pos = out.start;
     out.last = out.pos;
 
-    nal_bytes = codec_ctx->avc_nal_bytes;
+    nal_bytes = (avc && avc->nal_bytes) ? avc->nal_bytes
+                                        : codec_ctx->avc_nal_bytes;
     aud_sent = 0;
     sps_pps_sent = 0;
+    ps_pending = avc ? avc->dirty : 0;
 
     while (in) {
         if (ngx_rtmp_hls_copy(s, &rlen, &p, nal_bytes, &in) != NGX_OK) {
@@ -2313,6 +2721,30 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         ngx_log_debug2(NGX_LOG_DEBUG_RTMP, s->connection->log, 0,
                        "hls: h264 NAL type=%ui, len=%uD",
                        (ngx_uint_t) nal_type, len);
+
+        if (avc && (nal_type == NGX_RTMP_HLS_NAL_SPS ||
+                    nal_type == NGX_RTMP_HLS_NAL_PPS))
+        {
+            if (len <= sizeof(avc->buf)) {
+                avc->buf[0] = src_nal_type;
+
+                if (len > 1 &&
+                    ngx_rtmp_hls_copy(s, avc->buf + 1, &p, len - 1, &in)
+                    != NGX_OK)
+                {
+                    return NGX_ERROR;
+                }
+
+                if (ngx_rtmp_hls_update_ps(s, avc, nal_type, len) == NGX_OK) {
+                    ps_pending = 1;
+                    sps_pps_sent = 0;
+                }
+
+                continue;
+            }
+
+            ngx_rtmp_hls_report_ps(s, avc, "in-band SPS/PPS");
+        }
 
         if (nal_type >= 7 && nal_type <= 9) {
             if (ngx_rtmp_hls_copy(s, NULL, &p, len - 1, &in) != NGX_OK) {
@@ -2340,12 +2772,28 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         switch (nal_type) {
             case 1:
                 sps_pps_sent = 0;
+                /* sets may also change between IDRs */
+                if (ps_pending &&
+                    ngx_rtmp_hls_append_known_ps(avc, &out) == NGX_OK)
+                {
+                    ps_pending = 0;
+                }
                 break;
             case 5:
                 if (sps_pps_sent) {
                     break;
                 }
-                if (ngx_rtmp_hls_append_sps_pps(s, &out) != NGX_OK) {
+                rc = NGX_DECLINED;
+                if (avc) {
+                    rc = ngx_rtmp_hls_append_known_ps(avc, &out);
+                    if (rc == NGX_OK) {
+                        ps_pending = 0;
+                    }
+                }
+                if (rc == NGX_DECLINED) {
+                    rc = ngx_rtmp_hls_append_sps_pps(s, &out);
+                }
+                if (rc != NGX_OK) {
                     ngx_log_error(NGX_LOG_ERR, s->connection->log, 0,
                                   "hls: error appenging SPS/PPS NALs");
                 }
@@ -2387,6 +2835,15 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
         out.last += (len - 1);
     }
 
+    /*
+     * A message with parameter sets only is not a frame: let the message
+     * with the IDR itself start the fragment and feed the guard
+     */
+
+    if (avc && out.last == out.pos) {
+        return NGX_OK;
+    }
+
     ngx_memzero(&frame, sizeof(frame));
 
     frame.cc = ctx->video_cc;
@@ -2423,6 +2880,10 @@ ngx_rtmp_hls_video(ngx_rtmp_session_t *s, ngx_rtmp_header_t *h,
     } else if (frame.cc != ctx->video_cc) {
         /* A successful call with no output NALs writes no TS packets. */
         ctx->wrote_video = 1;
+
+        if (avc) {
+            avc->dirty = ps_pending;
+        }
     }
 
     ctx->video_cc = frame.cc;
@@ -2694,6 +3155,7 @@ ngx_rtmp_hls_create_app_conf(ngx_conf_t *cf)
     conf->variant_health = NGX_CONF_UNSET;
     conf->fragment_guard = NGX_CONF_UNSET;
     conf->diagnostics = NGX_CONF_UNSET;
+    conf->inband_sps_pps = NGX_CONF_UNSET;
     conf->variant_timeout = NGX_CONF_UNSET;
     conf->granularity = NGX_CONF_UNSET;
     conf->keys = NGX_CONF_UNSET;
@@ -2734,6 +3196,7 @@ ngx_rtmp_hls_merge_app_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(conf->variant_health, prev->variant_health, 0);
     ngx_conf_merge_value(conf->fragment_guard, prev->fragment_guard, 0);
     ngx_conf_merge_value(conf->diagnostics, prev->diagnostics, 0);
+    ngx_conf_merge_value(conf->inband_sps_pps, prev->inband_sps_pps, 0);
     if (conf->variant_health && !conf->variant_dynamic) {
         return "hls_variant_health requires hls_variant_dynamic on";
     }

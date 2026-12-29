@@ -6,6 +6,9 @@ comparația dintre `plain` și `aligned`, vezi [configurarea și rezultatele](gu
 Pentru testele separate de timestampuri RTMP și de sincronizare LOW/HIGH,
 vezi [diagnosticul și comenzile de reproducere](timing.md).
 
+Pentru cazul în care video H.264 se decodează prin RTMP, dar segmentele
+TS folosesc parametri AVC vechi, vezi [testul SPS/PPS](sps-pps.md).
+
 Copiază [arhiva oficială Nginx 1.23.0](https://nginx.org/download/nginx-1.23.0.tar.gz)
 în rădăcina fork-ului și rulează comenzile de mai jos cu Docker în mod Linux.
 Build-ul verifică amprenta SHA-256 a arhivei înainte de extragere.

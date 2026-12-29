@@ -3,8 +3,10 @@
 Modificarea nu schimbă sursa RTMP, autentificarea, limita de dispozitive sau
 configurația encoderului. Testele de laborator nu folosesc un client real.
 Cele trei opțiuni noi sunt implicit oprite. Corecția duratei se aplică
-și cu ele oprite. Un pachet întârziat nu mai transformă o diferență negativă
-într-o durată enormă, iar o durată deja măsurată nu mai scade.
+și cu ele oprite. Un pachet întârziat din fragmentul precedent nu mai
+transformă o diferență negativă într-o durată enormă. La un cadru-cheie
+eligibil, diferența dintre timestampurile video determină dacă se taie
+fragmentul și ce durată se declară, chiar dacă audio a ajuns mai departe.
 
 ## Configurația testată
 
@@ -106,6 +108,16 @@ ferestrei anterioare, marcarea ei ca suspendată și reluarea fără salt
 de secvență. Separat, o publicare exclusiv audio cu aceeași durată
 de 0,085 s produce un TS cu pachete media. Testul verifică scrierea
 acestor pachete, fără să valideze decodarea audio.
+
+### Audio în avans la tăierea video
+
+Cu audio în avans cu 200 ms, buildul `e2f3fca` declara 5,192 și 5,184 s
+pentru două fragmente cu începuturi video distanțate la 5,000 s.
+Testul compară `EXTINF` cu timpul primului pachet video din fiecare TS
+și verifică atât configurația implicită, cât și protecția activată.
+Pentru cadre-cheie la 4,9 s și la 9,8 s și o țintă de 5 s, primul
+fragment trebuie să se încheie la 9,8 s. Avansul audio nu trebuie să
+provoace o tăiere prematură la 4,9 s.
 
 ### Alinierea LOW și HIGH
 

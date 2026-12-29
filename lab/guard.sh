@@ -43,6 +43,26 @@ grep -qx '#EXTINF:5.000,' "$root/late_low/index.m3u8"
 [[ ! -e "$root/late_low/1.ts" ]]
 echo 'PASS late packet and dropping zero-duration tail'
 
+# AAC can arrive ahead of the next keyframe. The declared length and the
+# decision to cut must use video time, even with all guard options disabled.
+for app in original dynamic; do
+    APP=$app publish ahead_low 12000000 200
+    dir=/tmp/hls/$app/ahead_low
+    [[ $(grep -c '^#EXTINF:5.000,' "$dir/index.m3u8") == 2 ]]
+    for i in 0 1 2; do
+        ffprobe -v quiet -select_streams v:0 -show_entries packet=dts_time \
+            -of csv=p=0 "$dir/$i.ts" | sed -n '1p'
+    done | awk -F, 'NR > 1 && ($1 - last != 5) {exit 1} {last=$1} END {if (NR != 3) exit 1}'
+done
+# A keyframe at 4.9 s must not become eligible because AAC passed 5 s.
+ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=128x72:rate=60 \
+    -an -t 12 -c:v libx264 -threads 2 -preset ultrafast -tune zerolatency \
+    -g 294 -sc_threshold 0 -f flv /tmp/early.flv
+perl timing-publisher.pl early_low 12000000 200 </tmp/early.flv
+grep -qx '#EXTINF:9.800,' "$root/early_low/index.m3u8"
+[[ $(grep -c '^#EXTINF:' "$root/early_low/index.m3u8") == 2 ]]
+echo 'PASS AAC ahead: EXTINF matches keyframes and early keyframes do not cut'
+
 # Flat app: diagnostic mode and health filtering, no guard. The storm still
 # occurs. Check totals, bounded output and both health criteria independently.
 flat=/tmp/hls/flat
